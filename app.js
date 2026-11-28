@@ -1999,8 +1999,9 @@ async function saveDTR() {
     const date = document.getElementById('dtrDate').value;
     const timeIn = document.getElementById('dtrTimeIn').value;
     const timeOut = document.getElementById('dtrTimeOut').value;
-    const otHours = parseFloat(document.getElementById('dtrOTHours').value) || 0;
-    const lateMinutes = parseInt(document.getElementById('dtrLateMinutes').value) || 0;
+    // Blank = auto-calculate. A typed 0 is a real manual value and must be kept.
+    const otRaw = document.getElementById('dtrOTHours').value.trim();
+    const lateRaw = document.getElementById('dtrLateMinutes').value.trim();
     const status = document.getElementById('dtrStatus').value;
     const hourlyOverride = document.getElementById('dtrHourlyOverride').checked;
     const editId = document.getElementById('dtrEmployee').dataset.editId;
@@ -2021,11 +2022,20 @@ async function saveDTR() {
     // this is a Sunday and Settings has "Sunday = all hours OT" on) if
     // not manually set
     const calculatedOT = (timeIn && timeOut) ? calculateOTHours(timeIn, timeOut, date) : 0;
-    const finalOtHours = otHours || calculatedOT;
+    const finalOtHours = otRaw !== '' ? (parseFloat(otRaw) || 0) : calculatedOT;
 
-    // Auto-calculate late minutes if not manually set
-    const calculatedLate = calculateLateMinutes(timeIn);
-    const finalLateMinutes = lateMinutes || calculatedLate;
+    // Auto-calculate late minutes only if the field was left blank.
+    // Uses the same half-day-aware rule as the Paste DTR grid, so a PM-only
+    // arrival (e.g. 1:00 PM) is measured against PM Time In, not the AM start
+    // (which gave the bogus 300 min).
+    let finalLateMinutes;
+    if (lateRaw !== '') {
+        finalLateMinutes = Math.max(0, parseInt(lateRaw) || 0);
+    } else if (timeIn && timeOut) {
+        finalLateMinutes = computeDtrForDay(timeIn, timeOut, date)?.lateMinutes ?? calculateLateMinutes(timeIn);
+    } else {
+        finalLateMinutes = calculateLateMinutes(timeIn);
+    }
 
     const row = {
         employee_id: employeeId,
@@ -2070,8 +2080,9 @@ function editDTR(id) {
     document.getElementById('dtrDate').value = dtr.date;
     document.getElementById('dtrTimeIn').value = dtr.timeIn || '';
     document.getElementById('dtrTimeOut').value = dtr.timeOut || '';
-    document.getElementById('dtrOTHours').value = dtr.otHours || '';
-    document.getElementById('dtrLateMinutes').value = dtr.lateMinutes || '';
+    // Show 0 as 0 (not blank) so saving doesn't silently re-trigger auto-calc
+    document.getElementById('dtrOTHours').value = dtr.otHours ?? '';
+    document.getElementById('dtrLateMinutes').value = dtr.lateMinutes ?? '';
     document.getElementById('dtrStatus').value = dtr.status;
     document.getElementById('dtrHourlyOverride').checked = !!dtr.hourlyOverride;
 
