@@ -1787,6 +1787,9 @@ function mapDtrFromDb(row) {
         // flat daily/half-day rate. Late deduction and OT are unaffected
         // either way - see computeEmployeePayroll.
         hourlyOverride: row.hourly_override || false,
+        // Tagged as a holiday: every hour worked is OT, no flat day pay,
+        // no late deduction (same treatment as a Sunday under Sunday-all-OT).
+        isHoliday: row.is_holiday || false,
         createdAt: row.created_at
     };
 }
@@ -1861,7 +1864,7 @@ async function loadDTR() {
             <td>${dtr.totalHours ? dtr.totalHours.toFixed(2) + ' hrs' : '-'}</td>
             <td>${dtr.otHours ? dtr.otHours.toFixed(2) + ' hrs' : '0.00 hrs'}</td>
             <td>${dtr.lateMinutes || 0} min</td>
-            <td><span class="badge ${statusClass}">${capitalize(dtr.status)}</span></td>
+            <td><span class="badge ${statusClass}">${capitalize(dtr.status)}</span>${dtr.isHoliday ? ' <span class="badge badge-warning">HOLIDAY</span>' : ''}</td>
             <td class="actions">
                 <button class="btn-icon" onclick="editDTR('${dtr.id}')" title="Edit">
                     <i class="fas fa-pen"></i>
@@ -1989,6 +1992,7 @@ function showDTRAddModal() {
     document.getElementById('dtrLateMinutes').value = '';
     document.getElementById('dtrStatus').value = 'present';
     document.getElementById('dtrHourlyOverride').checked = false;
+    document.getElementById('dtrHoliday').checked = false;
     showModal('dtrModal');
 }
 
@@ -2004,6 +2008,7 @@ async function saveDTR() {
     const lateRaw = document.getElementById('dtrLateMinutes').value.trim();
     const status = document.getElementById('dtrStatus').value;
     const hourlyOverride = document.getElementById('dtrHourlyOverride').checked;
+    const isHoliday = document.getElementById('dtrHoliday').checked;
     const editId = document.getElementById('dtrEmployee').dataset.editId;
 
     if (!employeeId || !date) {
@@ -2022,14 +2027,18 @@ async function saveDTR() {
     // this is a Sunday and Settings has "Sunday = all hours OT" on) if
     // not manually set
     const calculatedOT = (timeIn && timeOut) ? calculateOTHours(timeIn, timeOut, date) : 0;
-    const finalOtHours = otRaw !== '' ? (parseFloat(otRaw) || 0) : calculatedOT;
+    // Holiday: every hour worked is OT, regardless of the OT field
+    const finalOtHours = isHoliday ? totalHours
+        : (otRaw !== '' ? (parseFloat(otRaw) || 0) : calculatedOT);
 
     // Auto-calculate late minutes only if the field was left blank.
     // Uses the same half-day-aware rule as the Paste DTR grid, so a PM-only
     // arrival (e.g. 1:00 PM) is measured against PM Time In, not the AM start
     // (which gave the bogus 300 min).
     let finalLateMinutes;
-    if (lateRaw !== '') {
+    if (isHoliday) {
+        finalLateMinutes = 0; // no late rules on a holiday
+    } else if (lateRaw !== '') {
         finalLateMinutes = Math.max(0, parseInt(lateRaw) || 0);
     } else if (timeIn && timeOut) {
         finalLateMinutes = computeDtrForDay(timeIn, timeOut, date)?.lateMinutes ?? calculateLateMinutes(timeIn);
@@ -2048,6 +2057,7 @@ async function saveDTR() {
         late_minutes: finalLateMinutes,
         status,
         hourly_override: hourlyOverride,
+        is_holiday: isHoliday,
         source: 'manual'
     };
 
@@ -2085,6 +2095,7 @@ function editDTR(id) {
     document.getElementById('dtrLateMinutes').value = dtr.lateMinutes ?? '';
     document.getElementById('dtrStatus').value = dtr.status;
     document.getElementById('dtrHourlyOverride').checked = !!dtr.hourlyOverride;
+    document.getElementById('dtrHoliday').checked = !!dtr.isHoliday;
 
     // Store ID for update
     document.getElementById('dtrEmployee').dataset.editId = id;
@@ -2472,6 +2483,10 @@ async function importPasteDtrAttendance() {
             const result = computeDtrForDay(timeIn, timeOut, dateStr);
             if (!result) return;
 
+            // Re-pasting over a day already tagged Holiday keeps it all-OT
+            const existingHoliday = dtrEntries.some(d =>
+                d.employeeId === employee.id && d.date === dateStr && d.isHoliday);
+
             rowsToUpsert.push({
                 employee_id: employee.id,
                 workspace_id: currentWorkspaceId,
@@ -2479,8 +2494,8 @@ async function importPasteDtrAttendance() {
                 time_in: timeIn,
                 time_out: timeOut,
                 total_hours: result.totalHours,
-                ot_hours: result.otHours,
-                late_minutes: result.lateMinutes,
+                ot_hours: existingHoliday ? result.totalHours : result.otHours,
+                late_minutes: existingHoliday ? 0 : result.lateMinutes,
                 status: result.status,
                 source: 'paste_import'
             });
@@ -3220,7 +3235,9 @@ function computeEmployeePayroll(emp, dtrs, startDate, endDate) {
     // isSunday flag, since that flag is only set on entries that went
     // through the Paste DTR grid's attendance engine - manual and
     // kiosk/QR entries need the same rule applied just as reliably.
-    const isSundayNoBasePay = d => isSundayDate(d.date) && settings.sundayAllOT;
+    // Entries tagged Holiday get the same treatment: all hours are OT,
+    // so no flat/hourly base pay on top of it.
+    const isSundayNoBasePay = d => d.isHoliday || (isSundayDate(d.date) && settings.sundayAllOT);
     const overrideDtrs = dtrs.filter(d => d.hourlyOverride && !isSundayNoBasePay(d));
     const standardDtrs = dtrs.filter(d => !d.hourlyOverride && !isSundayNoBasePay(d));
 
@@ -4700,6 +4717,7 @@ function importData(input) {
                     ot_hours: d.otHours || 0,
                     late_minutes: d.lateMinutes || 0,
                     status: d.status || 'present',
+                    is_holiday: !!d.isHoliday,
                     source: 'manual'
                 }));
                 const { error } = await supabaseClient
