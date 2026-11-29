@@ -3297,6 +3297,14 @@ function computeEmployeePayroll(emp, dtrs, startDate, endDate) {
     const otRate = settings.otRate || (hourlyRate * 1.25);
     const otPay = otRate * otHours;
 
+    // Holiday breakdown (for the payslip). Holiday hours are already part
+    // of otHours/otPay above - these fields just let the payslip show them
+    // on their own line instead of lumping them into Overtime.
+    const holidayDtrs = dtrs.filter(d => d.isHoliday);
+    const holidayOtHours = holidayDtrs.reduce((sum, d) => sum + (d.otHours || 0), 0);
+    const holidayOtPay = otRate * holidayOtHours;
+    const holidayDates = holidayDtrs.map(d => d.date).sort();
+
     // Late deductions
     let lateDeduction = 0;
     dtrs.forEach(dtr => {
@@ -3399,6 +3407,9 @@ function computeEmployeePayroll(emp, dtrs, startDate, endDate) {
         regularPay,
         otRate,
         otPay,
+        holidayOtHours,
+        holidayOtPay,
+        holidayDates,
         lateDeduction,
         lateMinutes: dtrs.reduce((sum, d) => sum + (d.lateMinutes || 0), 0),
         sssDeduction,
@@ -3807,12 +3818,20 @@ function generatePayslip(employeeId, startDate, endDate) {
                         <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">₱${formatNumber(payrollData.hourlyOverridePay)}</td>
                     </tr>
                     ` : ''}
-                    ${payrollData.otHours > 0 ? `
+                    ${(payrollData.otHours - (payrollData.holidayOtHours || 0)) > 0.0001 ? `
                     <tr>
                         <td style="padding: 6px; border: 1px solid #ddd;">Overtime Pay</td>
-                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">${payrollData.otHours.toFixed(2)}</td>
+                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">${(payrollData.otHours - (payrollData.holidayOtHours || 0)).toFixed(2)}</td>
                         <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">₱${formatNumber(payrollData.otRate || (payrollData.hourlyRate * 1.25))}</td>
-                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">₱${formatNumber(payrollData.otPay)}</td>
+                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">₱${formatNumber(payrollData.otPay - (payrollData.holidayOtPay || 0))}</td>
+                    </tr>
+                    ` : ''}
+                    ${payrollData.holidayOtHours > 0 ? `
+                    <tr>
+                        <td style="padding: 6px; border: 1px solid #ddd;">Holiday Pay (${(payrollData.holidayDates || []).map(d => formatDate(d)).join(', ')})</td>
+                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">${payrollData.holidayOtHours.toFixed(2)}</td>
+                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">₱${formatNumber(payrollData.otRate || (payrollData.hourlyRate * 1.25))}</td>
+                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">₱${formatNumber(payrollData.holidayOtPay)}</td>
                     </tr>
                     ` : ''}
                     <tr style="font-weight: bold; background: #f9f9f9;">
