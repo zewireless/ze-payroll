@@ -3830,7 +3830,7 @@ function generatePayslip(employeeId, startDate, endDate) {
                     <tr>
                         <td style="padding: 6px; border: 1px solid #ddd;">Holiday Pay (${(payrollData.holidayDates || []).map(d => formatDate(d)).join(', ')})</td>
                         <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">${payrollData.holidayOtHours.toFixed(2)}</td>
-                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">₱${formatNumber(payrollData.otRate || (payrollData.hourlyRate * 1.25))}</td>
+                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;"></td>
                         <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">₱${formatNumber(payrollData.holidayOtPay)}</td>
                     </tr>
                     ` : ''}
