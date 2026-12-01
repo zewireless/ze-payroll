@@ -4560,7 +4560,7 @@ function generateReport() {
         yearTotals.net += data.totals.net;
         const isSelected = m === month;
         monthLines.push(`
-            <tr style="cursor: pointer; ${isSelected ? 'background: var(--gray-100); font-weight: 600;' : ''}"
+            <tr style="cursor: pointer; ${isSelected ? 'background: rgba(59, 130, 246, 0.22); box-shadow: inset 3px 0 0 #3b82f6; font-weight: 600;' : ''}"
                 onclick="selectReportMonth('${year}-${pad2(m)}')">
                 <td>${label}</td>
                 <td style="text-align: right;">${data.rows.length}</td>
