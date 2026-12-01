@@ -2027,7 +2027,7 @@ async function saveDTR() {
     // this is a Sunday and Settings has "Sunday = all hours OT" on) if
     // not manually set
     const calculatedOT = (timeIn && timeOut) ? calculateOTHours(timeIn, timeOut, date) : 0;
-    // Holiday: every hour worked is OT, regardless of the OT field
+    // Holiday: every hour worked is OT, regardless of the OT field (late still applies)
     const finalOtHours = isHoliday ? totalHours
         : (otRaw !== '' ? (parseFloat(otRaw) || 0) : calculatedOT);
 
@@ -2036,9 +2036,7 @@ async function saveDTR() {
     // arrival (e.g. 1:00 PM) is measured against PM Time In, not the AM start
     // (which gave the bogus 300 min).
     let finalLateMinutes;
-    if (isHoliday) {
-        finalLateMinutes = 0; // no late rules on a holiday
-    } else if (lateRaw !== '') {
+    if (lateRaw !== '') {
         finalLateMinutes = Math.max(0, parseInt(lateRaw) || 0);
     } else if (timeIn && timeOut) {
         finalLateMinutes = computeDtrForDay(timeIn, timeOut, date)?.lateMinutes ?? calculateLateMinutes(timeIn);
@@ -2495,7 +2493,7 @@ async function importPasteDtrAttendance() {
                 time_out: timeOut,
                 total_hours: result.totalHours,
                 ot_hours: existingHoliday ? result.totalHours : result.otHours,
-                late_minutes: existingHoliday ? 0 : result.lateMinutes,
+                late_minutes: result.lateMinutes,
                 status: result.status,
                 source: 'paste_import'
             });
@@ -4143,7 +4141,7 @@ async function processQRScan(employee) {
     if (existingDTR) {
         // Time out
         const totalHours = calculateWorkHours(existingDTR.timeIn, timeStr);
-        const otHours = calculateOTHours(existingDTR.timeIn, timeStr, dateStr);
+        const otHours = existingDTR.isHoliday ? totalHours : calculateOTHours(existingDTR.timeIn, timeStr, dateStr);
         const lateMinutes = existingDTR.lateMinutes || calculateLateMinutes(existingDTR.timeIn);
         row = {
             employee_id: employee.id,
