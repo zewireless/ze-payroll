@@ -4461,6 +4461,65 @@ function renderAttendanceChart() {
 // Reports Functions
 // ============================================
 
+// Sums payroll for one month the same way the Payroll tab / payslips do:
+// each configured pay period (e.g. 1st-15th, 16th-End) is computed on its
+// own with computeEmployeePayroll(), then added up. Computing the whole
+// month as one big period would miss per-cutoff deductions/adjustments and
+// give numbers that don't match the payslips.
+function computeMonthPayroll(year, month) {
+    const periods = getPayPeriods().map(p => ({
+        label: p.label,
+        ...getPayPeriodRange(year, month, p)
+    }));
+    if (periods.length === 0) {
+        periods.push({
+            label: 'Full Month',
+            startDate: getMonthStartStr(year, month),
+            endDate: getMonthEndStr(year, month)
+        });
+    }
+
+    const rows = [];
+    const totals = { gross: 0, deductions: 0, net: 0, days: 0 };
+
+    employees.filter(e => e.status === 'active').forEach(emp => {
+        const row = { emp, days: 0, gross: 0, deductions: 0, net: 0, periods: [] };
+
+        periods.forEach(p => {
+            const empDTRs = dtrEntries.filter(d =>
+                d.employeeId === emp.id && d.date >= p.startDate && d.date <= p.endDate
+            );
+            if (empDTRs.length === 0) return;
+
+            const data = computeEmployeePayroll(emp, empDTRs, p.startDate, p.endDate);
+            // Same "nothing to pay" rule the Payroll tab uses
+            if (data.daysWorked === 0 && !data.hourlyOverridePay && !data.otPay) return;
+
+            row.days += data.daysWorked;
+            row.gross += data.grossPay;
+            row.deductions += data.totalDeductions;
+            row.net += data.netPay;
+            row.periods.push({ label: p.label, gross: data.grossPay, net: data.netPay });
+        });
+
+        if (row.periods.length > 0) {
+            rows.push(row);
+            totals.gross += row.gross;
+            totals.deductions += row.deductions;
+            totals.net += row.net;
+            totals.days += row.days;
+        }
+    });
+
+    rows.sort((a, b) => (a.emp.lastName || '').localeCompare(b.emp.lastName || ''));
+    return { rows, totals, periods };
+}
+
+function selectReportMonth(monthValue) {
+    document.getElementById('reportMonth').value = monthValue;
+    generateReport();
+}
+
 function generateReport() {
     const monthValue = document.getElementById('reportMonth').value;
     if (!monthValue) {
@@ -4469,67 +4528,103 @@ function generateReport() {
     }
 
     const [year, month] = monthValue.split('-').map(Number);
-    const startDate = getMonthStartStr(year, month);
-    const endDate = getMonthEndStr(year, month);
     const monthName = new Date(year, month - 1).toLocaleString('default', { month: 'long' });
-
     const container = document.getElementById('reportContent');
 
-    let reportHTML = `
+    // ---- Selected month: per-employee Gross / Net ----
+    const current = computeMonthPayroll(year, month);
+
+    const employeeRows = current.rows.map(r => `
+        <tr>
+            <td>
+                <strong>${r.emp.firstName} ${r.emp.lastName}</strong>
+                <br><small class="text-muted">${r.emp.id}${r.periods.length > 1 || current.periods.length > 1
+                    ? ' &bull; ' + r.periods.map(p => `${p.label}: ₱${formatNumber(p.net)}`).join(' | ')
+                    : ''}</small>
+            </td>
+            <td style="text-align: right;">${r.days}</td>
+            <td style="text-align: right;">₱${formatNumber(r.gross)}</td>
+            <td style="text-align: right; color: var(--danger);">-₱${formatNumber(r.deductions)}</td>
+            <td style="text-align: right;"><strong>₱${formatNumber(r.net)}</strong></td>
+        </tr>
+    `).join('');
+
+    // ---- Whole year: one line per month ----
+    const monthLines = [];
+    const yearTotals = { gross: 0, deductions: 0, net: 0 };
+    for (let m = 1; m <= 12; m++) {
+        const data = m === month ? current : computeMonthPayroll(year, m);
+        const label = new Date(year, m - 1).toLocaleString('default', { month: 'long' });
+        yearTotals.gross += data.totals.gross;
+        yearTotals.deductions += data.totals.deductions;
+        yearTotals.net += data.totals.net;
+        const isSelected = m === month;
+        monthLines.push(`
+            <tr style="cursor: pointer; ${isSelected ? 'background: var(--gray-100); font-weight: 600;' : ''}"
+                onclick="selectReportMonth('${year}-${pad2(m)}')">
+                <td>${label}</td>
+                <td style="text-align: right;">${data.rows.length}</td>
+                <td style="text-align: right;">${data.rows.length ? '₱' + formatNumber(data.totals.gross) : '—'}</td>
+                <td style="text-align: right;">${data.rows.length ? '₱' + formatNumber(data.totals.net) : '—'}</td>
+            </tr>
+        `);
+    }
+
+    container.innerHTML = `
         <div class="report-header">
             <h2>Payroll Summary Report</h2>
             <p>${monthName} ${year} | Generated: ${getNowDisplayStr()}</p>
         </div>
-        <div class="report-summary">
-    `;
 
-    const activeEmployees = employees.filter(e => e.status === 'active');
-    let totalGrossPay = 0;
-    let totalDeductions = 0;
-    let totalNetPay = 0;
-
-    activeEmployees.forEach(emp => {
-        const empDTRs = dtrEntries.filter(d =>
-            d.employeeId === emp.id &&
-            d.date >= startDate &&
-            d.date <= endDate
-        );
-
-        const payrollData = computeEmployeePayroll(emp, empDTRs, startDate, endDate);
-
-        if (payrollData.daysWorked > 0) {
-            totalGrossPay += payrollData.grossPay;
-            totalDeductions += payrollData.totalDeductions;
-            totalNetPay += payrollData.netPay;
-
-            reportHTML += `
-                <div class="summary-row">
-                    <span>${emp.firstName} ${emp.lastName} (${emp.id})</span>
-                    <span>₱${formatNumber(payrollData.netPay)}</span>
-                </div>
-            `;
-        }
-    });
-
-    reportHTML += `
+        <h4 style="margin: 16px 0 8px;">${monthName} ${year} &mdash; Employees</h4>
+        <div class="table-responsive">
+            <table class="table">
+                <thead>
+                    <tr>
+                        <th>Employee</th>
+                        <th style="text-align: right;">Days Worked</th>
+                        <th style="text-align: right;">Total Gross</th>
+                        <th style="text-align: right;">Deductions</th>
+                        <th style="text-align: right;">Total Net</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    ${employeeRows || '<tr><td colspan="5" class="text-muted" style="text-align:center;">No payroll for this month.</td></tr>'}
+                </tbody>
+                <tfoot>
+                    <tr style="font-weight: 700; border-top: 2px solid var(--gray-300);">
+                        <td>TOTAL (${current.rows.length} employees)</td>
+                        <td style="text-align: right;">${current.totals.days}</td>
+                        <td style="text-align: right;">₱${formatNumber(current.totals.gross)}</td>
+                        <td style="text-align: right; color: var(--danger);">-₱${formatNumber(current.totals.deductions)}</td>
+                        <td style="text-align: right;">₱${formatNumber(current.totals.net)}</td>
+                    </tr>
+                </tfoot>
+            </table>
         </div>
-        <div class="report-summary" style="margin-top: 16px;">
-            <div class="summary-row">
-                <span>Total Gross Pay</span>
-                <span>₱${formatNumber(totalGrossPay)}</span>
-            </div>
-            <div class="summary-row">
-                <span>Total Deductions</span>
-                <span style="color: var(--danger);">-₱${formatNumber(totalDeductions)}</span>
-            </div>
-            <div class="summary-row" style="font-size: 18px; border-top: 2px solid var(--gray-300); margin-top: 8px; padding-top: 12px;">
-                <span>Total Net Pay</span>
-                <strong>₱${formatNumber(totalNetPay)}</strong>
-            </div>
+
+        <h4 style="margin: 28px 0 8px;">${year} &mdash; Per Month <small class="text-muted">(click a month to open it)</small></h4>
+        <div class="table-responsive">
+            <table class="table">
+                <thead>
+                    <tr>
+                        <th>Month</th>
+                        <th style="text-align: right;">Employees Paid</th>
+                        <th style="text-align: right;">Total Gross</th>
+                        <th style="text-align: right;">Total Net</th>
+                    </tr>
+                </thead>
+                <tbody>${monthLines.join('')}</tbody>
+                <tfoot>
+                    <tr style="font-weight: 700; border-top: 2px solid var(--gray-300);">
+                        <td colspan="2">${year} TOTAL</td>
+                        <td style="text-align: right;">₱${formatNumber(yearTotals.gross)}</td>
+                        <td style="text-align: right;">₱${formatNumber(yearTotals.net)}</td>
+                    </tr>
+                </tfoot>
+            </table>
         </div>
     `;
-
-    container.innerHTML = reportHTML;
 }
 
 // ============================================
