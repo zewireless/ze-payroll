@@ -1600,6 +1600,8 @@ async function addEmployee() {
     document.getElementById('dailyRate').value = settings.defaultDailyRate || 400;
     document.getElementById('hourlyRate').value = settings.defaultHourlyRate || 50;
     document.getElementById('baseDailyPayInput').value = settings.baseDailyPay || 500;
+    document.getElementById('rateEffectiveGroup')?.classList.add('hidden');
+    renderRateHistory(null);
     document.getElementById('hireDate').value = getTodayDateStr();
     document.getElementById('sssNumber').value = '';
     document.getElementById('philhealthNumber').value = '';
@@ -1638,6 +1640,11 @@ function editEmployee(id) {
     document.getElementById('dailyRate').value = emp.dailyRate || 0;
     document.getElementById('hourlyRate').value = emp.hourlyRate || 0;
     document.getElementById('baseDailyPayInput').value = emp.baseDailyPay || settings.baseDailyPay || 500;
+    const effInput = document.getElementById('rateEffectiveDate');
+    if (effInput) effInput.value = getTodayDateStr();
+    const effGroup = document.getElementById('rateEffectiveGroup');
+    if (effGroup) effGroup.classList.remove('hidden');
+    renderRateHistory(emp.id);
     document.getElementById('hireDate').value = emp.hireDate || '';
     document.getElementById('sssNumber').value = emp.sssNumber || '';
     document.getElementById('philhealthNumber').value = emp.philhealthNumber || '';
@@ -1705,9 +1712,26 @@ async function saveEmployee() {
         return;
     }
 
+    // --- Effective-dated rates: never rewrite past days when a rate changes ---
+    const effectiveRaw = (document.getElementById('rateEffectiveDate')?.value || '').trim();
+    const existingEmp = editId ? employees.find(e => e.id === editId) : null;
+    let rateHistoryChanged = false;
+    let storedRates = { dailyRate, hourlyRate, baseDailyPay };
+    if (existingEmp) {
+        const changed = (existingEmp.dailyRate || 0) !== dailyRate ||
+            (existingEmp.hourlyRate || 0) !== hourlyRate ||
+            (existingEmp.baseDailyPay || 0) !== baseDailyPay;
+        // Also treat as a change if only the effective date was edited against existing history
+        if (changed) {
+            const newest = recordRateChange(existingEmp, { dailyRate, hourlyRate, baseDailyPay }, effectiveRaw);
+            storedRates = { dailyRate: newest.dailyRate, hourlyRate: newest.hourlyRate, baseDailyPay: newest.baseDailyPay };
+            rateHistoryChanged = true;
+        }
+    }
+
     const employeeObj = {
         id: employeeId, firstName, middleName, lastName, position, department,
-        email, phone, address, dailyRate, hourlyRate, baseDailyPay, hireDate,
+        email, phone, address, dailyRate: storedRates.dailyRate, hourlyRate: storedRates.hourlyRate, baseDailyPay: storedRates.baseDailyPay, hireDate,
         sssNumber, philhealthNumber, pagibigNumber, tin,
         paymentMethod, paymentAccountName, paymentAccountNumber, paymentNote, status
     };
@@ -1720,6 +1744,8 @@ async function saveEmployee() {
         showToast('Failed to save employee: ' + error.message, 'error');
         return;
     }
+
+    if (rateHistoryChanged) await syncFullConfigToSupabase();
 
     if (pin) {
         const { error: pinError } = await supabaseClient.rpc('set_employee_pin', {
@@ -1749,6 +1775,11 @@ async function deleteEmployee(id) {
         return;
     }
 
+    if (settings.rateHistory && settings.rateHistory[id]) {
+        delete settings.rateHistory[id];
+        localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(settings));
+        syncFullConfigToSupabase();
+    }
     await loadEmployees();
     await loadDTR();
     updateDashboard();
@@ -3215,6 +3246,95 @@ async function savePayrollAdjustment(employeeId, startDate, endDate, adjustment)
     return true;
 }
 
+// ============================================
+// Employee Rate History (effective-dated rates)
+// ============================================
+// settings.rateHistory = { [employeeId]: [ { from:'YYYY-MM-DD', dailyRate, hourlyRate, baseDailyPay }, ... ] }
+// Each entry applies from its `from` date onward, until the next entry.
+// The first entry (from '1900-01-01') is the original/baseline rate, so
+// DTR days before a rate change are always paid at the old rate.
+// Stored inside settings, so it syncs through app_config like everything else.
+const RATE_BASELINE_DATE = '1900-01-01';
+
+function getRateHistory(empId) {
+    const list = (settings.rateHistory && settings.rateHistory[empId]) || [];
+    return [...list].sort((a, b) => a.from.localeCompare(b.from));
+}
+
+function getEmployeeRatesOn(emp, dateStr) {
+    const history = getRateHistory(emp.id);
+    let entry = null;
+    if (history.length) {
+        entry = history[0];
+        for (const h of history) {
+            if (h.from <= dateStr) entry = h; else break;
+        }
+    }
+    const src = entry || emp;
+    const dailyRate = src.dailyRate || settings.defaultDailyRate || 500;
+    return {
+        dailyRate,
+        hourlyRate: src.hourlyRate || settings.defaultHourlyRate || (dailyRate / 8),
+        baseDailyPay: src.baseDailyPay || settings.baseDailyPay || dailyRate
+    };
+}
+
+// Records a rate change. effectiveDate '' = correction (rewrites the
+// baseline so it applies to all dates not covered by a later change).
+function recordRateChange(emp, newRates, effectiveDate) {
+    if (!settings.rateHistory) settings.rateHistory = {};
+    let list = getRateHistory(emp.id);
+    if (!list.length) {
+        list = [{
+            from: RATE_BASELINE_DATE,
+            dailyRate: emp.dailyRate || 0,
+            hourlyRate: emp.hourlyRate || 0,
+            baseDailyPay: emp.baseDailyPay || 0
+        }];
+    }
+    const from = effectiveDate || RATE_BASELINE_DATE;
+    const entry = { from, ...newRates };
+    const idx = list.findIndex(h => h.from === from);
+    if (idx >= 0) list[idx] = entry; else list.push(entry);
+    list.sort((a, b) => a.from.localeCompare(b.from));
+    settings.rateHistory[emp.id] = list;
+    localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(settings));
+    return list[list.length - 1]; // newest entry = "current" rate shown on employee list
+}
+
+function removeRateHistoryEntry(empId, from) {
+    if (!settings.rateHistory || !settings.rateHistory[empId]) return;
+    let list = settings.rateHistory[empId].filter(h => h.from !== from);
+    if (list.length <= 1) delete settings.rateHistory[empId];
+    else settings.rateHistory[empId] = list;
+    localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(settings));
+}
+
+function renderRateHistory(empId) {
+    const box = document.getElementById('rateHistoryList');
+    if (!box) return;
+    const list = empId ? getRateHistory(empId) : [];
+    if (list.length < 2) {
+        box.innerHTML = '<small style="color:#888;">No rate changes recorded yet.</small>';
+        return;
+    }
+    box.innerHTML = '<small><strong>Rate history</strong></small><table style="width:100%;font-size:12px;border-collapse:collapse;margin-top:4px;">' +
+        list.map((h, i) => `<tr>
+            <td style="padding:2px 4px;">${i === 0 ? 'Before ' + formatDate(list[1].from) : 'From ' + formatDate(h.from)}</td>
+            <td style="padding:2px 4px;">Daily ₱${formatNumber(h.dailyRate)}</td>
+            <td style="padding:2px 4px;">Hourly ₱${formatNumber(h.hourlyRate)}</td>
+            <td style="padding:2px 4px;text-align:right;">${i === 0 ? '' : `<a href="#" onclick="event.preventDefault(); deleteRateEntry('${empId}','${h.from}')">remove</a>`}</td>
+        </tr>`).join('') + '</table>';
+}
+
+async function deleteRateEntry(empId, from) {
+    if (!confirm('Remove this rate change? Days from that date will use the previous rate.')) return;
+    removeRateHistoryEntry(empId, from);
+    renderRateHistory(empId);
+    await syncFullConfigToSupabase();
+    if (document.getElementById('payrollMonthFilter')?.value) loadPayroll();
+}
+
 function computeEmployeePayroll(emp, dtrs, startDate, endDate) {
     const adjustment = getPayrollAdjustment(emp.id, startDate, endDate);
 
@@ -3271,36 +3391,56 @@ function computeEmployeePayroll(emp, dtrs, startDate, endDate) {
     const regularHours = Math.min(totalHours, maxRegularHours);
     const otHours = dtrs.reduce((sum, d) => sum + (d.otHours || 0), 0);
 
-    // Daily rate based calculation
-    const dailyRate = emp.dailyRate || settings.defaultDailyRate || 500;
-    const hourlyRate = emp.hourlyRate || settings.defaultHourlyRate || (dailyRate / 8);
-    const baseDailyPay = emp.baseDailyPay || settings.baseDailyPay || dailyRate;
+    // Rates are effective-dated: each DTR day is paid at the rate that was
+    // in effect on that date (see getEmployeeRatesOn), so changing an
+    // employee's rate later never alters earlier days.
+    const latestRates = getEmployeeRatesOn(emp, endDate);
+    const dailyRate = latestRates.dailyRate;
+    const hourlyRate = latestRates.hourlyRate;
+    const baseDailyPay = latestRates.baseDailyPay;
 
-    // Hourly-override pay: actual hours worked (excluding OT, which is
-    // already paid separately via otPay below) times the hourly rate,
-    // instead of a flat daily/half-day rate. E.g. in at 8:01, out at
-    // 12:00 (undertime, 3.98 hrs) pays for 3.98 hrs instead of a flat
-    // half day; in at 2:00 PM, out at 6:00 PM pays 3 regular hours
-    // (2-5 PM) plus 1 OT hour (5-6 PM) via the normal OT calculation.
-    const hourlyOverrideHours = overrideDtrs.reduce(
-        (sum, d) => sum + Math.max(0, (d.totalHours || 0) - (d.otHours || 0)), 0
-    );
-    const hourlyOverridePay = hourlyOverrideHours * hourlyRate;
+    // Group days by the rate they were paid at (for payslip breakdown)
+    const rateSegmentsMap = {};
+    const segFor = (date) => {
+        const r = getEmployeeRatesOn(emp, date);
+        const key = r.dailyRate + '|' + r.hourlyRate;
+        if (!rateSegmentsMap[key]) {
+            rateSegmentsMap[key] = { dailyRate: r.dailyRate, hourlyRate: r.hourlyRate, fullDays: 0, halfDays: 0, overrideHours: 0, firstDate: date, lastDate: date };
+        }
+        const s = rateSegmentsMap[key];
+        if (date < s.firstDate) s.firstDate = date;
+        if (date > s.lastDate) s.lastDate = date;
+        return s;
+    };
+
+    standardDtrs.forEach(d => {
+        if (d.status === 'present' || d.status === 'late') segFor(d.date).fullDays += 1;
+        else if (d.status === 'half_day') segFor(d.date).halfDays += 1;
+    });
+    overrideDtrs.forEach(d => {
+        segFor(d.date).overrideHours += Math.max(0, (d.totalHours || 0) - (d.otHours || 0));
+    });
+    const rateSegments = Object.values(rateSegmentsMap).sort((a, b) => a.firstDate.localeCompare(b.firstDate));
+
+    const hourlyOverrideHours = rateSegments.reduce((s, x) => s + x.overrideHours, 0);
+    const hourlyOverridePay = rateSegments.reduce((s, x) => s + x.overrideHours * x.hourlyRate, 0);
 
     // Regular pay = daily rate * full days + half daily rate * half days
     //             + actual-hours pay for any hourly-override entries
-    const regularPay = (dailyRate * fullDaysWorked) + (dailyRate * 0.5 * halfDaysWorked) + hourlyOverridePay;
+    const regularPay = rateSegments.reduce((s, x) =>
+        s + (x.dailyRate * x.fullDays) + (x.dailyRate * 0.5 * x.halfDays) + (x.overrideHours * x.hourlyRate), 0);
 
-    // OT pay = hourly rate * 1.25 * OT hours (PH law: 125% for OT on regular days)
+    // OT pay: flat settings.otRate if set, else 125% of that day's hourly rate
+    const otRateOn = (date) => settings.otRate || (getEmployeeRatesOn(emp, date).hourlyRate * 1.25);
     const otRate = settings.otRate || (hourlyRate * 1.25);
-    const otPay = otRate * otHours;
+    const otPay = dtrs.reduce((s, d) => s + (d.otHours || 0) * otRateOn(d.date), 0);
 
     // Holiday breakdown (for the payslip). Holiday hours are already part
     // of otHours/otPay above - these fields just let the payslip show them
     // on their own line instead of lumping them into Overtime.
     const holidayDtrs = dtrs.filter(d => d.isHoliday);
     const holidayOtHours = holidayDtrs.reduce((sum, d) => sum + (d.otHours || 0), 0);
-    const holidayOtPay = otRate * holidayOtHours;
+    const holidayOtPay = holidayDtrs.reduce((s, d) => s + (d.otHours || 0) * otRateOn(d.date), 0);
     const holidayDates = holidayDtrs.map(d => d.date).sort();
 
     // Late deductions
@@ -3402,6 +3542,7 @@ function computeEmployeePayroll(emp, dtrs, startDate, endDate) {
         dailyRate,
         hourlyRate,
         baseDailyPay,
+        rateSegments,
         regularPay,
         otRate,
         otPay,
@@ -3794,28 +3935,31 @@ function generatePayslip(employeeId, startDate, endDate) {
                         <th style="text-align: right; padding: 6px; border: 1px solid #ddd;">Rate</th>
                         <th style="text-align: right; padding: 6px; border: 1px solid #ddd;">Amount</th>
                     </tr>
-                    <tr>
-                        <td style="padding: 6px; border: 1px solid #ddd;">Basic Pay (${payrollData.fullDaysWorked} full ${payrollData.fullDaysWorked === 1 ? 'day' : 'days'})</td>
-                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">${payrollData.fullDaysWorked}</td>
-                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">₱${formatNumber(payrollData.dailyRate)}</td>
-                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">₱${formatNumber(payrollData.dailyRate * payrollData.fullDaysWorked)}</td>
-                    </tr>
-                    ${payrollData.halfDaysWorked > 0 ? `
-                    <tr>
-                        <td style="padding: 6px; border: 1px solid #ddd;">Half-Day Pay (${payrollData.halfDaysWorked} half ${payrollData.halfDaysWorked === 1 ? 'day' : 'days'})</td>
-                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">${payrollData.halfDaysWorked}</td>
-                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">₱${formatNumber(payrollData.dailyRate * 0.5)}</td>
-                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">₱${formatNumber(payrollData.dailyRate * 0.5 * payrollData.halfDaysWorked)}</td>
-                    </tr>
-                    ` : ''}
-                    ${payrollData.hourlyOverrideHours > 0 ? `
-                    <tr>
-                        <td style="padding: 6px; border: 1px solid #ddd;">Hourly-Rate Pay (undertime override)</td>
-                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">${payrollData.hourlyOverrideHours.toFixed(2)}</td>
-                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">₱${formatNumber(payrollData.hourlyRate)}</td>
-                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">₱${formatNumber(payrollData.hourlyOverridePay)}</td>
-                    </tr>
-                    ` : ''}
+                    ${(() => {
+                        const segs = (payrollData.rateSegments && payrollData.rateSegments.length) ? payrollData.rateSegments
+                            : [{ dailyRate: payrollData.dailyRate, hourlyRate: payrollData.hourlyRate, fullDays: payrollData.fullDaysWorked, halfDays: payrollData.halfDaysWorked, overrideHours: payrollData.hourlyOverrideHours }];
+                        const multi = segs.length > 1;
+                        const tag = s => multi ? ` @ ₱${formatNumber(s.dailyRate)}/day (${formatDate(s.firstDate)}${s.firstDate !== s.lastDate ? ' - ' + formatDate(s.lastDate) : ''})` : '';
+                        return segs.map(s => `
+                    ${(s.fullDays > 0 || !multi) ? `<tr>
+                        <td style="padding: 6px; border: 1px solid #ddd;">Basic Pay (${s.fullDays} full ${s.fullDays === 1 ? 'day' : 'days'})${multi ? tag(s) : ''}</td>
+                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">${s.fullDays}</td>
+                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">₱${formatNumber(s.dailyRate)}</td>
+                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">₱${formatNumber(s.dailyRate * s.fullDays)}</td>
+                    </tr>` : ''}
+                    ${s.halfDays > 0 ? `<tr>
+                        <td style="padding: 6px; border: 1px solid #ddd;">Half-Day Pay (${s.halfDays} half ${s.halfDays === 1 ? 'day' : 'days'})${multi ? tag(s) : ''}</td>
+                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">${s.halfDays}</td>
+                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">₱${formatNumber(s.dailyRate * 0.5)}</td>
+                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">₱${formatNumber(s.dailyRate * 0.5 * s.halfDays)}</td>
+                    </tr>` : ''}
+                    ${s.overrideHours > 0 ? `<tr>
+                        <td style="padding: 6px; border: 1px solid #ddd;">Hourly-Rate Pay (undertime override)${multi ? tag(s) : ''}</td>
+                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">${s.overrideHours.toFixed(2)}</td>
+                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">₱${formatNumber(s.hourlyRate)}</td>
+                        <td style="text-align: right; padding: 6px; border: 1px solid #ddd;">₱${formatNumber(s.hourlyRate * s.overrideHours)}</td>
+                    </tr>` : ''}`).join('');
+                    })()}
                     ${(payrollData.otHours - (payrollData.holidayOtHours || 0)) > 0.0001 ? `
                     <tr>
                         <td style="padding: 6px; border: 1px solid #ddd;">Overtime Pay</td>
